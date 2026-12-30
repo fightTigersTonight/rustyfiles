@@ -1,0 +1,54 @@
+name: Build Windows x64 installer
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-win-x64:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+      - name: Build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          shared-key: win-x64-ferry
+      - name: Test rf-nearby and Ferry desktop rules
+        run: |
+          cargo test --locked -p rf-nearby
+          cargo test --locked -p rf-app -- ferry
+          cargo test --locked -p rf-app -- the_ferry_page_leaves_no_row_out_by_a_value
+      - name: Build release binaries
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - name: Collect files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory publish, launcher/x64 -Force | Out-Null
+          $a = 'target/release'
+          Copy-Item "$a/rustyfiles.exe", "$a/directlook.exe", "$a/rustyfiles-shellguard.exe", "$a/rustyfiles-elevated.exe", "$a/rustyfiles_dialog.dll", LICENSE publish
+          Copy-Item "$a/rustyfiles-launcher.exe" launcher/x64/rustyfiles-launcher.exe
+      - name: Install vpk
+        run: dotnet tool install -g vpk --version 1.2.161
+      - name: Pack installer
+        shell: pwsh
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw
+          if ($cargo -match '(?m)^version\s*=\s*"([^"]+)"') { $ver = $Matches[1] } else { $ver = '1.3.6-beta.1' }
+          Write-Host "Packing version $ver"
+          vpk pack -u rustyfiles -v $ver -p publish -e rustyfiles.exe --packTitle rustyfiles --packAuthors "Özer Güzel" -i crates/rf-app/assets/rustyfiles.ico -s crates/rf-app/assets/splash.gif --splashProgressColor "#ff6a1a" --signParallel 1 --signTemplate "powershell -NoProfile -ExecutionPolicy Bypass -File ${{ github.workspace }}/scripts/vpk-sign.ps1 ${{ github.workspace }}/launcher/x64/rustyfiles-launcher.exe {{file}}"
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: rustyfiles-win-x64-installer
+          path: |
+            Releases/rustyfiles-win-Setup.exe
+            Releases/rustyfiles-win-Portable.zip
+          if-no-files-found: error
+          retention-days: 7

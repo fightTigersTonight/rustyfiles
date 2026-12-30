@@ -303,6 +303,7 @@ pub async fn incoming(inner: Arc<Inner>, incoming: quinn::Incoming, before_hello
         }
         Purpose::Pair => pair(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &hello.name, &fp, false).await,
         Purpose::Speed => speed_serve(&inner, &conn, &mut ctl_send, &mut ctl_recv, &hello.id, &fp).await,
+        Purpose::Announce { port } => announce_serve(&inner, &conn, &mut ctl_send, &hello, &fp, port).await,
     }
 }
 
@@ -963,19 +964,27 @@ async fn measure(mut s: quinn::RecvStream) -> anyhow::Result<(u64, u64)> {
 
 /// Starts pairing with a device: both sides show the same code and both users confirm it.
 pub async fn pair_with(inner: Arc<Inner>, addrs: Vec<SocketAddr>, peer_id: String, peer_name: String) {
+    let resolved_id = std::sync::Arc::new(std::sync::Mutex::new(peer_id.clone()));
+    let resolved_for_err = resolved_id.clone();
     let r = async {
         let conn = connect(&inner, &addrs, &peer_id).await?;
         let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("no certificate"))?;
-        anyhow::ensure!(crate::identity::id_of(&fp) == peer_id, "another device answered at that address");
+        let actual_id = crate::identity::id_of(&fp);
+        if !peer_id.is_empty() {
+            anyhow::ensure!(actual_id == peer_id, "another device answered at that address");
+        }
+        let effective_id = if peer_id.is_empty() { actual_id } else { peer_id };
+        *resolved_id.lock().unwrap_or_else(|e| e.into_inner()) = effective_id.clone();
         let (mut send, mut recv) = conn.open_bi().await?;
         let hello = Hello { proto: proto::PROTOCOL, id: inner.me.id.clone(), name: inner.cfg.name.clone(), os: inner.cfg.os.clone(), purpose: Purpose::Pair };
         proto::write_frame(&mut send, &hello).await?;
-        pair(&inner, &conn, &mut send, &mut recv, &peer_id, &peer_name, &fp, true).await
+        pair(&inner, &conn, &mut send, &mut recv, &effective_id, &peer_name, &fp, true).await
     }
     .await;
     if let Err(e) = r {
-        log::warn!("nearby: pairing with {peer_id}: {e:#}");
-        inner.listener.paired(peer_id, false);
+        let id = resolved_for_err.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        log::warn!("nearby: pairing with {id}: {e:#}");
+        inner.listener.paired(id, false);
     }
 }
 
@@ -1027,6 +1036,85 @@ async fn pair(
     let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     inner.listener.paired(peer_id.to_string(), ok);
     Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------------------------------- announce
+
+/// Handles a cross-subnet check-in from an already-trusted peer: records its remote IP and listening port.
+async fn announce_serve(
+    inner: &Arc<Inner>,
+    conn: &quinn::Connection,
+    send: &mut quinn::SendStream,
+    hello: &Hello,
+    fp: &str,
+    port: u16,
+) -> anyhow::Result<()> {
+    if !inner.trusts(fp) {
+        let _ = proto::write_frame(send, &proto::AnnounceAck { ok: false, name: String::new(), os: String::new(), port: 0 }).await;
+        let _ = send.finish();
+        return Ok(());
+    }
+    if port > 0 {
+        inner.peer_seen(crate::discovery::Seen {
+            id: hello.id.clone(),
+            name: hello.name.clone(),
+            os: hello.os.clone(),
+            proto: proto::PROTOCOL,
+            vis: "trusted".into(),
+            addrs: vec![conn.remote_address().ip()],
+            port,
+            link_kind: crate::LinkKind::Unknown,
+            link_mbps: 0,
+        });
+    }
+    let own_port = inner.endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
+    proto::write_frame(send, &proto::AnnounceAck { ok: true, name: inner.cfg.name.clone(), os: inner.cfg.os.clone(), port: own_port }).await?;
+    let _ = send.finish();
+    Ok(())
+}
+
+/// Announces this device's listening port to an already-trusted peer at `addr` so both devices list each other without mDNS.
+pub async fn announce(inner: Arc<Inner>, addr: SocketAddr) {
+    let r = async {
+        let conn = connect(&inner, &[addr], "").await?;
+        let fp = crate::tls::peer_fingerprint(&conn).ok_or_else(|| anyhow!("no certificate"))?;
+        if !inner.trusts(&fp) {
+            conn.close(2u32.into(), b"not trusted");
+            return Ok(());
+        }
+        let own_port = inner.endpoint.local_addr().map(|a| a.port()).unwrap_or(0);
+        let (mut send, mut recv) = conn.open_bi().await?;
+        let hello = Hello {
+            proto: proto::PROTOCOL,
+            id: inner.me.id.clone(),
+            name: inner.cfg.name.clone(),
+            os: inner.cfg.os.clone(),
+            purpose: Purpose::Announce { port: own_port },
+        };
+        proto::write_frame(&mut send, &hello).await?;
+        let _ = send.finish();
+        let ack: proto::AnnounceAck = tokio::time::timeout(Duration::from_secs(5), proto::read_frame(&mut recv)).await??;
+        if ack.ok {
+            let id = crate::identity::id_of(&fp);
+            inner.peer_seen(crate::discovery::Seen {
+                id,
+                name: proto::device_name(&ack.name),
+                os: ack.os,
+                proto: proto::PROTOCOL,
+                vis: "trusted".into(),
+                addrs: vec![addr.ip()],
+                port: if ack.port > 0 { ack.port } else { addr.port() },
+                link_kind: crate::LinkKind::Unknown,
+                link_mbps: 0,
+            });
+        }
+        conn.close(0u32.into(), b"announced");
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = r {
+        log::debug!("nearby: announce to {addr}: {e:#}");
+    }
 }
 
 #[cfg(test)]

@@ -202,7 +202,15 @@ impl Nearby {
         let client = tls::client_config(&me).map_err(net)?;
         let endpoint = {
             let _guard = rt.enter();
-            quinn::Endpoint::server(server, SocketAddr::from((if config.local_only { [127, 0, 0, 1] } else { [0, 0, 0, 0] }, config.port))).map_err(|e| NearbyError::Network(e.to_string()))?
+            let bind_ip = if config.local_only { [127, 0, 0, 1] } else { [0, 0, 0, 0] };
+            match quinn::Endpoint::server(server.clone(), SocketAddr::from((bind_ip, config.port))) {
+                Ok(ep) => ep,
+                Err(e) if config.port != 0 => {
+                    log::warn!("nearby: cannot bind preferred port {} ({e}); falling back to an ephemeral port", config.port);
+                    quinn::Endpoint::server(server, SocketAddr::from((bind_ip, 0))).map_err(|e| NearbyError::Network(e.to_string()))?
+                }
+                Err(e) => return Err(NearbyError::Network(e.to_string())),
+            }
         };
         let inner = Arc::new(Inner {
             trust: Mutex::new(trust::TrustStore::load(&dir)),
@@ -279,6 +287,15 @@ impl Nearby {
         self.inner.endpoint.local_addr().map(|a| a.port()).unwrap_or(0)
     }
 
+    /// A LAN address (`ip:port`) another device on the same network can try to reach directly when mDNS is unavailable.
+    pub fn local_address(&self) -> Option<String> {
+        let port = self.port();
+        if port == 0 {
+            return None;
+        }
+        local_lan_ip().map(|ip| format!("{ip}:{port}"))
+    }
+
     pub fn visibility(&self) -> Visibility {
         self.inner.visibility()
     }
@@ -351,6 +368,14 @@ impl Nearby {
     pub fn send_to_address(&self, address: String, paths: Vec<String>) -> Result<u64, NearbyError> {
         let addr: SocketAddr = address.parse().map_err(|_| NearbyError::UnknownPeer(address.clone()))?;
         Ok(self.spawn_send(vec![addr], String::new(), paths))
+    }
+
+    /// Checks in with an already-trusted device at `host:port` so both sides list each other across routed subnets without mDNS.
+    pub fn announce_to_address(&self, address: String) -> Result<(), NearbyError> {
+        let addr: SocketAddr = address.parse().map_err(|_| NearbyError::UnknownPeer(address.clone()))?;
+        let inner = self.inner.clone();
+        self.spawn(transfer::announce(inner, addr));
+        Ok(())
     }
 
     fn spawn_send(&self, addrs: Vec<SocketAddr>, peer_id: String, paths: Vec<String>) -> u64 {
@@ -801,6 +826,26 @@ fn usable_addrs(addrs: &[IpAddr], port: u16, endpoint_v6: bool) -> Vec<SocketAdd
     let mut addrs: Vec<IpAddr> = addrs.iter().copied().filter(|a| endpoint_v6 || a.is_ipv4()).collect();
     addrs.sort_by_key(|a| a.is_ipv6());
     addrs.into_iter().map(|a| SocketAddr::new(a, port)).collect()
+}
+
+/// Finds this device's primary IPv4 LAN address via a routing-table lookup (no packets are sent).
+/// Probes RFC1918 private targets first and skips link-local and RFC2544/TUN fake-IP ranges (e.g. Clash 198.18.0.0/15).
+pub fn local_lan_ip() -> Option<std::net::Ipv4Addr> {
+    for target in ["192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80", "172.16.0.1:80", "8.8.8.8:80", "1.1.1.1:80"] {
+        let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else { continue };
+        if sock.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(SocketAddr::V4(addr)) = sock.local_addr() {
+            let ip = *addr.ip();
+            let o = ip.octets();
+            let fake_ip = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+            if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_link_local() && !fake_ip {
+                return Some(ip);
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]

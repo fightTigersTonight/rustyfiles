@@ -390,3 +390,75 @@ fn pairing_started_on_both_devices_at_once_asks_once_and_pairs() {
     assert_eq!(a.nearby.trusted().len(), 1);
     assert_eq!(b.nearby.trusted().len(), 1);
 }
+
+#[test]
+fn pair_with_address_accepts_empty_id_and_rejects_wrong_id() {
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+
+    // Wrong explicit id must still fail without asking the user.
+    a.nearby.pair_with_address(addr(&b), "00000000000000000000".into()).unwrap();
+    assert!(matches!(next(&a.events), Ev::Paired(_, false)));
+    assert!(b.events.recv_timeout(Duration::from_millis(300)).is_err(), "B was bothered by a mismatched id");
+
+    // Empty peer id resolves from the TLS certificate and still requires matching 6-digit code confirmation.
+    a.nearby.pair_with_address(addr(&b), String::new()).unwrap();
+    let Ev::Code(peer_on_b, code_b) = next(&b.events) else { panic!("B shows no code") };
+    let Ev::Code(peer_on_a, code_a) = next(&a.events) else { panic!("A shows no code") };
+    assert_eq!(code_a, code_b);
+    assert_eq!(peer_on_a, b.nearby.id());
+    assert_eq!(peer_on_b, a.nearby.id());
+    a.nearby.confirm_pairing(peer_on_a, true);
+    b.nearby.confirm_pairing(peer_on_b, true);
+    assert!(matches!(next(&a.events), Ev::Paired(_, true)));
+    assert!(matches!(next(&b.events), Ev::Paired(_, true)));
+    assert_eq!(a.nearby.trusted().len(), 1);
+    assert_eq!(b.nearby.trusted().len(), 1);
+}
+
+#[test]
+fn announced_trusted_peer_becomes_visible_and_receives_files() {
+    let a = device("A", true);
+    let b = device("B", true);
+    b.nearby.set_visibility(Visibility::Everyone);
+
+    // Before pairing, announce is ignored.
+    a.nearby.announce_to_address(addr(&b)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(b.nearby.peers().is_empty(), "an untrusted peer must not appear");
+
+    // Pair A and B, then let A announce to B.
+    a.nearby.pair_with_address(addr(&b), String::new()).unwrap();
+    let Ev::Code(id_on_b, _) = next(&b.events) else { panic!() };
+    let Ev::Code(id_on_a, _) = next(&a.events) else { panic!() };
+    a.nearby.confirm_pairing(id_on_a, true);
+    b.nearby.confirm_pairing(id_on_b, true);
+    assert!(matches!(next(&a.events), Ev::Paired(_, true)));
+    assert!(matches!(next(&b.events), Ev::Paired(_, true)));
+
+    b.nearby.set_visibility(Visibility::Trusted);
+    a.nearby.announce_to_address(addr(&b)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        if b.nearby.peers().iter().any(|p| p.id == a.nearby.id() && p.trusted)
+            && a.nearby.peers().iter().any(|p| p.id == b.nearby.id() && p.trusted)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(b.nearby.peers().iter().any(|p| p.id == a.nearby.id() && p.trusted), "B did not list A");
+    assert!(a.nearby.peers().iter().any(|p| p.id == b.nearby.id() && p.trusted), "A did not list B");
+
+    // B can now send to A by peer id without knowing A's address ahead of time.
+    let src = tempfile::tempdir().unwrap();
+    let file = src.path().join("from_pc.txt");
+    std::fs::write(&file, b"hello phone").unwrap();
+    b.nearby.send(a.nearby.id(), vec![file.to_string_lossy().into()]).unwrap();
+    let Ev::Receiving(offer) = next(&a.events) else { panic!("A did not auto-receive") };
+    assert_eq!(offer.from_name, "B");
+    let Ev::Finished(_, r) = next(&a.events) else { panic!("A did not finish") };
+    assert!(r.ok, "{r:?}");
+    assert_eq!(std::fs::read(a.inbox.path().join("from_pc.txt")).unwrap(), b"hello phone");
+}

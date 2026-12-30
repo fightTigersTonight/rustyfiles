@@ -26,6 +26,8 @@ use crate::theme::{self, Palette};
 
 /// "Everyone" lasts this long, then the crate falls back to trusted devices.
 const EVERYONE_MINUTES: u32 = 10;
+/// Preferred UDP port so paired phones can reach this PC directly after restarts (falls back to an ephemeral port if busy).
+const DEFAULT_PORT: u16 = 55771;
 /// An unanswered question goes away a little after the other side stops waiting (the crate waits three minutes).
 const QUESTION_LIFE: Duration = Duration::from_secs(185);
 const WINDOW_W: f32 = 380.;
@@ -119,6 +121,8 @@ pub struct Ferry {
     peers: Vec<Peer>,
     /// Why discovery or the whole service could not start, for the Settings page.
     problem: Option<String>,
+    /// This PC's LAN `ip:port` for manual pairing/sending from a phone when mDNS is blocked.
+    local_addr: Option<String>,
     transfers: HashMap<u64, std::sync::mpsc::Sender<Step>>,
     /// The transfers coming in, with the name of the device they come from (for the toast when they arrive).
     incoming: HashMap<u64, String>,
@@ -205,7 +209,7 @@ fn start(w: Started, cx: &mut App) {
         state_dir: dir.to_string_lossy().into_owned(),
         inbox: w.inbox.clone(),
         auto_accept_trusted: w.auto_accept_trusted,
-        port: 0,
+        port: DEFAULT_PORT,
         discovery: true,
         everyone_minutes: EVERYONE_MINUTES,
         local_only: false,
@@ -230,6 +234,7 @@ fn stop(cx: &mut App) {
     f.started = None;
     f.peers.clear();
     f.problem = None;
+    f.local_addr = None;
     f.questions.clear();
     for key in f.in_toast.drain() {
         rf_win::toast_post::remove(crate::installer::APP_ID, &key);
@@ -874,7 +879,7 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         n.set(n.get() + 1);
         needs_on(p, ("ferry-needs", n.get()), on, t!("Ferry'yi kullan"), row, |_, cx| settings::update(cx, |s| s.ferry_enabled = true))
     };
-    let (nearby, peers, problem) = if on { cx.try_global::<Ferry>().map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone())).unwrap_or_default() } else { Default::default() };
+    let (nearby, peers, problem, local_addr) = if on { cx.try_global::<Ferry>().map(|f| (f.nearby.clone(), f.peers.clone(), f.problem.clone(), f.local_addr.clone())).unwrap_or_default() } else { Default::default() };
     if let Some(problem) = problem {
         v.push(card(p, L::TriangleAlert, t!("Yakındaki cihazlar aranamıyor"), Some(problem.as_str()), div().into_any_element()));
     }
@@ -904,11 +909,12 @@ pub(crate) fn page(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
     .when(seen_by_all, |d| d.child(note_line(p, t!("Bu sayfa açıkken bu bilgisayarı herkes görür; sayfadan çıkınca önceki seçim geri gelir. Listeden yaptığınız seçim kalır."), false)))
     .into_any_element()));
     let name = name_of(s);
+    let name_desc = if let Some(addr) = local_addr.as_deref() { format!("{name} · {addr}") } else { name };
     v.push(need(card(
         p,
         L::Pencil,
         t!("Cihaz adı"),
-        Some(name.as_str()),
+        Some(name_desc.as_str()),
         button("ferry-name", p, t!("Değiştir…"), move |window, cx| {
             let ok = crate::prompt::Button::new(t!("Kaydet"), crate::prompt::Kind::Primary, |text, _, cx| {
                 let text = text.unwrap_or_default().trim().to_string();
@@ -1096,6 +1102,8 @@ fn os_name(os: &str) -> &str {
         "windows" => "Windows",
         "macos" => "macOS",
         "linux" => "Linux",
+        "android" => "Android",
+        "ios" => "iOS",
         other => other,
     }
 }
@@ -1147,9 +1155,16 @@ fn measure(peer_id: String, cx: &mut App) {
 fn watch_link(cx: &mut App) {
     cx.spawn(async move |cx| {
         loop {
-            let link = cx.background_executor().spawn(async { rf_win::network::lan_link() }).await;
+            let nearby = cx.update(|cx| cx.has_global::<Ferry>().then(|| cx.global::<Ferry>().nearby.clone()).flatten());
+            let Some(nearby) = nearby else { break };
+            let n_bg = nearby.clone();
+            let (link, addr) = cx.background_executor().spawn(async move { (rf_win::network::lan_link(), n_bg.local_address()) }).await;
             let running = cx.update(|cx| {
-                let Some(n) = cx.has_global::<Ferry>().then(|| cx.global::<Ferry>().nearby.clone()).flatten() else { return false };
+                if !cx.has_global::<Ferry>() {
+                    return false;
+                }
+                let f = cx.global_mut::<Ferry>();
+                let Some(n) = f.nearby.clone() else { return false };
                 let (kind, mbps) = match link {
                     Some((rf_win::network::LinkType::Wifi, m)) => (LinkKind::Wifi, m),
                     Some((rf_win::network::LinkType::Ethernet, m)) => (LinkKind::Ethernet, m),
@@ -1157,6 +1172,13 @@ fn watch_link(cx: &mut App) {
                     None => (LinkKind::Unknown, 0),
                 };
                 n.set_link(kind, mbps);
+                let changed = f.local_addr != addr;
+                if changed {
+                    f.local_addr = addr;
+                }
+                if changed {
+                    cx.refresh_windows();
+                }
                 true
             });
             if !running {

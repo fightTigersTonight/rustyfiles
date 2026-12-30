@@ -32,6 +32,19 @@ pub enum Purpose {
     Pair,
     /// A speed test: no file, no question; see `transfer::speed_serve`.
     Speed,
+    /// Cross-subnet presence check-in for already-trusted peers (registers sender's remote IP + listening port).
+    Announce { port: u16 },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AnnounceAck {
+    pub ok: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub port: u16,
 }
 
 /// One entry of an offer: a file, a folder that must exist even when empty, or a symbolic link. `path` is relative, with `/` between

@@ -1,0 +1,33 @@
+# Standalone UniFFI bridge exposing rf-nearby (Ferry) to the Android app (android/).
+# Excluded from the root desktop workspace so Windows/Linux/macOS builds stay unaffected.
+[workspace]
+members = [".", "bindgen"]
+
+[package]
+name = "rf-android"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Ferry (rf-nearby) UniFFI bridge for the rustyfiles Android companion app"
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "rf_android"
+
+[dependencies]
+rf-nearby = { path = "../rf-nearby" }
+thiserror = "2"
+anyhow = "1"
+log = "0.4"
+uniffi = { version = "0.32" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+android_logger = "0.14"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 4
+# Keep dynamic/UniFFI metadata symbols so uniffi-bindgen can inspect the .so.
+strip = false
